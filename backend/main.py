@@ -1,5 +1,5 @@
 
-from datetime import date
+from datetime import date, timedelta
 from backend.db import shutdown_db
 
 from fastapi import FastAPI, HTTPException, Query
@@ -74,11 +74,20 @@ def orders_history(
             end_date=end_date
         )
 
-        return orders.to_dict(orient="records")
+        records = orders.to_dict(orient="records")
+
+        for order in records:
+            value = order.get("order_date")
+
+            if hasattr(value, "days_from_epoch"):
+                order["order_date"] = (
+                    date(1970, 1, 1) + timedelta(days=value.days_from_epoch)
+                ).isoformat()
+
+        return records
 
     except ValueError as error:
         raise HTTPException(
             status_code=400,
             detail=str(error)
         )
-
