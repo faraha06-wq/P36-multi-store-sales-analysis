@@ -27,87 +27,64 @@ def get_stores():
         close_db()
 
 
-def load_daily_counters():
+def load_orders(start_date=None, end_date=None):
+    if start_date is None:
+        start_date = date.today() - timedelta(days=367)
+
+    if end_date is None:
+        end_date = date.today()
+
+    if start_date > end_date:
+        raise ValueError(
+            "La date de début doit précéder la date de fin."
+        )
+
     session = connect_db()
 
     try:
         stores = session.execute(
             "SELECT store_id FROM stores"
         ).all()
-
-        data = []
 
         query = session.prepare("""
-            SELECT order_date, orders_count, revenue_cents
-            FROM sales_counters_by_store
-            WHERE store_id = ?
-        """)
-
-        for store in stores:
-            rows = session.execute(query, (store.store_id,))
-
-            for row in rows:
-                data.append({
-                    "store_id": store.store_id,
-                    "order_date": str(row.order_date),
-                    "total_orders": row.orders_count or 0,
-                    "total_revenue": (row.revenue_cents or 0) / 100
-                })
-
-        return pd.DataFrame(data)
-
-    finally:
-        close_db()
-
-
-def load_orders():
-    session = connect_db()
-
-    try:
-        stores = session.execute(
-            "SELECT store_id FROM stores"
-        ).all()
-
-        counter_query = session.prepare("""
-            SELECT order_date
-            FROM sales_counters_by_store
-            WHERE store_id = ?
-        """)
-
-        orders_query = session.prepare("""
-            SELECT store_id, order_date, status,
-                   total_amount, payment_method
+            SELECT store_id, order_date, order_ts, order_id,
+                   customer_id, status, total_amount, payment_method
             FROM orders_by_store_day
             WHERE store_id = ? AND order_date = ?
         """)
 
         data = []
+        current_date = start_date
 
-        for store in stores:
-            dates = session.execute(
-                counter_query, (store.store_id,)
-            )
-
-            for day in dates:
+        while current_date <= end_date:
+            for store in stores:
                 rows = session.execute(
-                    orders_query,
-                    (store.store_id, day.order_date)
+                    query,
+                    (store.store_id, current_date)
                 )
 
                 for row in rows:
                     data.append({
                         "store_id": row.store_id,
                         "order_date": str(row.order_date),
+                        "order_ts": row.order_ts,
+                        "order_id": str(row.order_id),
+                        "customer_id": row.customer_id,
                         "status": row.status,
                         "total_amount": float(row.total_amount),
                         "payment_method": row.payment_method
                     })
+
+            current_date += timedelta(days=1)
 
         return pd.DataFrame(
             data,
             columns=[
                 "store_id",
                 "order_date",
+                "order_ts",
+                "order_id",
+                "customer_id",
                 "status",
                 "total_amount",
                 "payment_method"
@@ -118,7 +95,55 @@ def load_orders():
         close_db()
 
 
-def get_filtered_orders(store_id=None, start_date=None, end_date=None):
+def load_daily_counters():
+    session = connect_db()
+
+    try:
+        stores = session.execute(
+            "SELECT store_id FROM stores"
+        ).all()
+
+        query = session.prepare("""
+            SELECT order_date, orders_count, revenue_cents
+            FROM sales_counters_by_store
+            WHERE store_id = ?
+        """)
+
+        data = []
+
+        for store in stores:
+            rows = session.execute(
+                query,
+                (store.store_id,)
+            )
+
+            for row in rows:
+                data.append({
+                    "store_id": store.store_id,
+                    "order_date": str(row.order_date),
+                    "total_orders": row.orders_count or 0,
+                    "total_revenue": (row.revenue_cents or 0) / 100
+                })
+
+        return pd.DataFrame(
+            data,
+            columns=[
+                "store_id",
+                "order_date",
+                "total_orders",
+                "total_revenue"
+            ]
+        )
+
+    finally:
+        close_db()
+
+
+def get_filtered_orders(
+    store_id=None,
+    start_date=None,
+    end_date=None
+):
     if start_date is None:
         start_date = date.today() - timedelta(days=365)
 
@@ -163,7 +188,7 @@ def get_filtered_orders(store_id=None, start_date=None, end_date=None):
                 for row in rows:
                     data.append({
                         "store_id": row.store_id,
-                        "order_date": row.order_date,
+                        "order_date": str(row.order_date),
                         "order_ts": row.order_ts,
                         "order_id": str(row.order_id),
                         "customer_id": row.customer_id,
@@ -196,10 +221,34 @@ def sales_by_store():
             columns=["store_id", "total_orders", "total_revenue"]
         )
 
-    return df.groupby("store_id").agg(
+    return df.groupby("store_id", as_index=False).agg(
         total_orders=("total_orders", "sum"),
         total_revenue=("total_revenue", "sum")
-    ).reset_index()
+    )
+
+
+def sales_by_store_period(start_date, end_date):
+    df = load_daily_counters()
+
+    if df.empty:
+        return pd.DataFrame(
+            columns=["store_id", "total_orders", "total_revenue"]
+        )
+
+    df = df[
+        (pd.to_datetime(df["order_date"]).dt.date >= start_date)
+        & (pd.to_datetime(df["order_date"]).dt.date <= end_date)
+    ]
+
+    if df.empty:
+        return pd.DataFrame(
+            columns=["store_id", "total_orders", "total_revenue"]
+        )
+
+    return df.groupby("store_id", as_index=False).agg(
+        total_orders=("total_orders", "sum"),
+        total_revenue=("total_revenue", "sum")
+    )
 
 
 def sales_by_day():
@@ -210,10 +259,10 @@ def sales_by_day():
             columns=["order_date", "total_orders", "total_revenue"]
         )
 
-    return df.groupby("order_date").agg(
+    return df.groupby("order_date", as_index=False).agg(
         total_orders=("total_orders", "sum"),
         total_revenue=("total_revenue", "sum")
-    ).reset_index()
+    )
 
 
 def sales_by_status():
@@ -245,14 +294,24 @@ def sales_by_payment():
 def global_statistics():
     df = load_daily_counters()
 
+    if df.empty:
+        return {
+            "total_orders": 0,
+            "total_revenue": 0,
+            "average_order": 0,
+            "total_stores": 0
+        }
+
+    total_orders = int(df["total_orders"].sum())
+    total_revenue = float(df["total_revenue"].sum())
+
     return {
-        "total_orders": int(df["total_orders"].sum()) if not df.empty else 0,
-        "total_revenue": round(df["total_revenue"].sum(), 2) if not df.empty else 0,
+        "total_orders": total_orders,
+        "total_revenue": round(total_revenue, 2),
         "average_order": (
-            round(df["total_revenue"].sum() / df["total_orders"].sum(), 2)
-            if not df.empty and df["total_orders"].sum() > 0
-            else 0
+            round(total_revenue / total_orders, 2)
+            if total_orders > 0 else 0
         ),
-        "total_stores": df["store_id"].nunique() if not df.empty else 0
+        "total_stores": int(df["store_id"].nunique())
     }
 

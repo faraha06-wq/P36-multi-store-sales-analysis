@@ -1,57 +1,60 @@
 
-import uuid
-from datetime import datetime, timezone
-from decimal import Decimal
+import os
+import requests
 
-from backend.db import connect_db, close_db, OrderItem
+from dotenv import load_dotenv
 
-session = connect_db()
+load_dotenv()
 
-try:
-    store_id = session.execute(
-        "SELECT store_id FROM stores LIMIT 1"
-    ).one().store_id
+API_URL = os.getenv(
+    "API_URL",
+    "http://127.0.0.1:8000"
+)
 
-    order_id = uuid.uuid4()
-    order_datetime = datetime.now(timezone.utc)
-    order_date = order_datetime.date()
 
-    items = [
-        OrderItem(
-            "Laptop",
-            "Informatique",
-            1,
-            Decimal("6500.00")
+def test_one_order():
+    stores_response = requests.get(
+        f"{API_URL}/stores",
+        timeout=20
+    )
+    stores_response.raise_for_status()
+
+    stores = stores_response.json()
+
+    if not stores:
+        raise RuntimeError(
+            "Aucun magasin disponible."
         )
-    ]
 
-    insert_order = session.prepare("""
-        INSERT INTO orders_by_store_day (
-            store_id, order_date, order_ts, order_id,
-            customer_id, payment_method, status,
-            total_amount, items
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """)
+    payload = {
+        "store_id": stores[0]["store_id"],
+        "customer_id": "TEST001",
+        "payment_method": "CASH",
+        "status": "COMPLETED",
+        "items": [
+            {
+                "product": "Laptop",
+                "category": "Informatique",
+                "quantity": 1,
+                "unit_price": 6500.00
+            }
+        ]
+    }
 
-    insert_id = session.prepare("""
-        INSERT INTO orders_by_id (
-            order_id, order_date, order_ts, store_id
-        ) VALUES (?, ?, ?, ?)
-    """)
+    response = requests.post(
+        f"{API_URL}/orders",
+        json=payload,
+        timeout=30
+    )
+    response.raise_for_status()
 
-    session.execute(insert_order, (
-        store_id, order_date, order_datetime, order_id,
-        "TEST001", "CASH", "COMPLETED",
-        Decimal("6500.00"), items
-    ))
-
-    session.execute(insert_id, (
-        order_id, order_date, order_datetime, store_id
-    ))
+    result = response.json()
 
     print("Test commande: OK")
-    print("Order ID:", order_id)
+    print("Order ID:", result["order_id"])
+    print("Montant:", result["total_amount"])
 
-finally:
-    close_db()
+
+if __name__ == "__main__":
+    test_one_order()
 

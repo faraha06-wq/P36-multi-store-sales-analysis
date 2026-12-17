@@ -1,9 +1,10 @@
 
-from cassandra.cluster import Cluster
-from collections import namedtuple
-from dotenv import load_dotenv
-from threading import Lock
 import os
+from threading import Lock
+from collections import namedtuple
+
+from dotenv import load_dotenv
+from cassandra.cluster import Cluster
 
 load_dotenv()
 
@@ -24,9 +25,6 @@ connection_lock = Lock()
 def connect_db():
     global cluster, session
 
-    if session is not None and not session.is_shutdown:
-        return session
-
     with connection_lock:
         if session is not None and not session.is_shutdown:
             return session
@@ -36,13 +34,13 @@ def connect_db():
             port=CASSANDRA_PORT
         )
 
-        cluster.register_user_type(
-            KEYSPACE,
-            "order_item",
-            OrderItem
-        )
-
         try:
+            cluster.register_user_type(
+                KEYSPACE,
+                "order_item",
+                OrderItem
+            )
+
             session = cluster.connect(KEYSPACE)
             return session
 
