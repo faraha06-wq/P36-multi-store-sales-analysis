@@ -1,5 +1,7 @@
 
 from datetime import date, timedelta
+from threading import Lock
+import time
 
 import pandas as pd
 from cassandra.concurrent import execute_concurrent_with_args
@@ -17,6 +19,10 @@ ORDER_COLUMNS = [
     "total_amount",
     "payment_method"
 ]
+
+ORDERS_CACHE = {}
+CACHE_DURATION = 60
+CACHE_LOCK = Lock()
 
 
 def get_stores():
@@ -40,7 +46,40 @@ def get_stores():
         close_db()
 
 
+def _get_order_partitions(session, stores, start_date, end_date):
+    query = session.prepare("""
+        SELECT order_date
+        FROM sales_counters_by_store
+        WHERE store_id = ?
+    """)
+
+    partitions = []
+
+    for store_id in stores:
+        rows = session.execute(query, (store_id,))
+
+        for row in rows:
+            order_date = date.fromisoformat(str(row.order_date))
+
+            if start_date <= order_date <= end_date:
+                partitions.append((store_id, row.order_date))
+
+    return partitions
+
+
 def _load_orders_parallel(session, stores, start_date, end_date):
+    session.default_timeout = 60
+
+    partitions = _get_order_partitions(
+        session,
+        stores,
+        start_date,
+        end_date
+    )
+
+    if not partitions:
+        return []
+
     query = session.prepare("""
         SELECT store_id, order_date, order_ts, order_id,
                customer_id, status, total_amount, payment_method
@@ -48,37 +87,32 @@ def _load_orders_parallel(session, stores, start_date, end_date):
         WHERE store_id = ? AND order_date = ?
     """)
 
-    parameters = []
-    current_date = start_date
-
-    while current_date <= end_date:
-        for store_id in stores:
-            parameters.append((store_id, current_date))
-
-        current_date += timedelta(days=1)
-
-    results = execute_concurrent_with_args(
-        session,
-        query,
-        parameters,
-        concurrency=16,
-        raise_on_first_error=True
-    )
-
     data = []
+    batch_size = 100
 
-    for success, rows in results:
-        for row in rows:
-            data.append({
-                "store_id": row.store_id,
-                "order_date": str(row.order_date),
-                "order_ts": row.order_ts,
-                "order_id": str(row.order_id),
-                "customer_id": row.customer_id,
-                "status": row.status,
-                "total_amount": float(row.total_amount),
-                "payment_method": row.payment_method
-            })
+    for index in range(0, len(partitions), batch_size):
+        batch = partitions[index:index + batch_size]
+
+        results = execute_concurrent_with_args(
+            session,
+            query,
+            batch,
+            concurrency=4,
+            raise_on_first_error=True
+        )
+
+        for success, rows in results:
+            for row in rows:
+                data.append({
+                    "store_id": row.store_id,
+                    "order_date": str(row.order_date),
+                    "order_ts": row.order_ts,
+                    "order_id": str(row.order_id),
+                    "customer_id": row.customer_id,
+                    "status": row.status,
+                    "total_amount": float(row.total_amount),
+                    "payment_method": row.payment_method
+                })
 
     return data
 
@@ -95,27 +129,46 @@ def load_orders(start_date=None, end_date=None):
             "La date de début doit précéder la date de fin."
         )
 
-    session = connect_db()
+    cache_key = (start_date, end_date)
 
-    try:
-        stores = [
-            row.store_id
-            for row in session.execute(
-                "SELECT store_id FROM stores"
+    with CACHE_LOCK:
+        cached = ORDERS_CACHE.get(cache_key)
+
+        if cached is not None:
+            cached_time, cached_df = cached
+
+            if time.monotonic() - cached_time < CACHE_DURATION:
+                return cached_df.copy()
+
+        session = connect_db()
+
+        try:
+            stores = [
+                row.store_id
+                for row in session.execute(
+                    "SELECT store_id FROM stores"
+                )
+            ]
+
+            data = _load_orders_parallel(
+                session,
+                stores,
+                start_date,
+                end_date
             )
-        ]
 
-        data = _load_orders_parallel(
-            session,
-            stores,
-            start_date,
-            end_date
-        )
+            df = pd.DataFrame(data, columns=ORDER_COLUMNS)
 
-        return pd.DataFrame(data, columns=ORDER_COLUMNS)
+            ORDERS_CACHE.clear()
+            ORDERS_CACHE[cache_key] = (
+                time.monotonic(),
+                df.copy()
+            )
 
-    finally:
-        close_db()
+            return df
+
+        finally:
+            close_db()
 
 
 def load_daily_counters():
