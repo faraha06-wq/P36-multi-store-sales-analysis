@@ -2,8 +2,21 @@
 from datetime import date, timedelta
 
 import pandas as pd
+from cassandra.concurrent import execute_concurrent_with_args
 
 from backend.db import connect_db, close_db
+
+
+ORDER_COLUMNS = [
+    "store_id",
+    "order_date",
+    "order_ts",
+    "order_id",
+    "customer_id",
+    "status",
+    "total_amount",
+    "payment_method"
+]
 
 
 def get_stores():
@@ -27,6 +40,49 @@ def get_stores():
         close_db()
 
 
+def _load_orders_parallel(session, stores, start_date, end_date):
+    query = session.prepare("""
+        SELECT store_id, order_date, order_ts, order_id,
+               customer_id, status, total_amount, payment_method
+        FROM orders_by_store_day
+        WHERE store_id = ? AND order_date = ?
+    """)
+
+    parameters = []
+    current_date = start_date
+
+    while current_date <= end_date:
+        for store_id in stores:
+            parameters.append((store_id, current_date))
+
+        current_date += timedelta(days=1)
+
+    results = execute_concurrent_with_args(
+        session,
+        query,
+        parameters,
+        concurrency=16,
+        raise_on_first_error=True
+    )
+
+    data = []
+
+    for success, rows in results:
+        for row in rows:
+            data.append({
+                "store_id": row.store_id,
+                "order_date": str(row.order_date),
+                "order_ts": row.order_ts,
+                "order_id": str(row.order_id),
+                "customer_id": row.customer_id,
+                "status": row.status,
+                "total_amount": float(row.total_amount),
+                "payment_method": row.payment_method
+            })
+
+    return data
+
+
 def load_orders(start_date=None, end_date=None):
     if start_date is None:
         start_date = date.today() - timedelta(days=367)
@@ -42,54 +98,21 @@ def load_orders(start_date=None, end_date=None):
     session = connect_db()
 
     try:
-        stores = session.execute(
-            "SELECT store_id FROM stores"
-        ).all()
+        stores = [
+            row.store_id
+            for row in session.execute(
+                "SELECT store_id FROM stores"
+            )
+        ]
 
-        query = session.prepare("""
-            SELECT store_id, order_date, order_ts, order_id,
-                   customer_id, status, total_amount, payment_method
-            FROM orders_by_store_day
-            WHERE store_id = ? AND order_date = ?
-        """)
-
-        data = []
-        current_date = start_date
-
-        while current_date <= end_date:
-            for store in stores:
-                rows = session.execute(
-                    query,
-                    (store.store_id, current_date)
-                )
-
-                for row in rows:
-                    data.append({
-                        "store_id": row.store_id,
-                        "order_date": str(row.order_date),
-                        "order_ts": row.order_ts,
-                        "order_id": str(row.order_id),
-                        "customer_id": row.customer_id,
-                        "status": row.status,
-                        "total_amount": float(row.total_amount),
-                        "payment_method": row.payment_method
-                    })
-
-            current_date += timedelta(days=1)
-
-        return pd.DataFrame(
-            data,
-            columns=[
-                "store_id",
-                "order_date",
-                "order_ts",
-                "order_id",
-                "customer_id",
-                "status",
-                "total_amount",
-                "payment_method"
-            ]
+        data = _load_orders_parallel(
+            session,
+            stores,
+            start_date,
+            end_date
         )
+
+        return pd.DataFrame(data, columns=ORDER_COLUMNS)
 
     finally:
         close_db()
@@ -168,38 +191,14 @@ def get_filtered_orders(
                 )
             ]
 
-        query = session.prepare("""
-            SELECT store_id, order_date, order_ts, order_id,
-                   customer_id, status, total_amount, payment_method
-            FROM orders_by_store_day
-            WHERE store_id = ? AND order_date = ?
-        """)
+        data = _load_orders_parallel(
+            session,
+            stores,
+            start_date,
+            end_date
+        )
 
-        data = []
-        current_date = start_date
-
-        while current_date <= end_date:
-            for current_store in stores:
-                rows = session.execute(
-                    query,
-                    (current_store, current_date)
-                )
-
-                for row in rows:
-                    data.append({
-                        "store_id": row.store_id,
-                        "order_date": str(row.order_date),
-                        "order_ts": row.order_ts,
-                        "order_id": str(row.order_id),
-                        "customer_id": row.customer_id,
-                        "status": row.status,
-                        "total_amount": float(row.total_amount),
-                        "payment_method": row.payment_method
-                    })
-
-            current_date += timedelta(days=1)
-
-        df = pd.DataFrame(data)
+        df = pd.DataFrame(data, columns=ORDER_COLUMNS)
 
         if not df.empty:
             df = df.sort_values(
